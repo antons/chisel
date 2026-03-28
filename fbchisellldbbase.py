@@ -92,14 +92,18 @@ def evaluateExpressionValue(
     value = frame.EvaluateExpression(expression, options)
     error = value.GetError()
 
-    # Retry if the error could be resolved by first importing UIKit.
-    if (
-        error.type == lldb.eErrorTypeExpression
-        and error.value == lldb.eExpressionParseError
-        and importModule(frame, "UIKit")
-    ):
-        value = frame.EvaluateExpression(expression, options)
-        error = value.GetError()
+    # Retry if the error could be resolved by first importing the UI framework.
+    if error.type == lldb.eErrorTypeExpression and error.value == lldb.eExpressionParseError:
+        for module in ["UIKit", "AppKit", "CoreFoundation", "CoreGraphics"]:
+            if not importModule(frame, module):
+                continue
+            value = frame.EvaluateExpression(expression, options)
+            error = value.GetError()
+            if (
+                error.type != lldb.eErrorTypeExpression
+                or error.value != lldb.eExpressionParseError
+            ):
+                break
 
     if printErrors and not isSuccess(error):
         print(error)

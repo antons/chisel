@@ -18,6 +18,107 @@ def lldbcommands():
     return [FBVisualizeCommand()]
 
 
+def _evaluateBooleanExpression(expression):
+    result = fb.evaluateExpressionValue("(BOOL)({})".format(expression), printErrors=False)
+    error = result.GetError()
+    return fb.isSuccess(error) and result.GetValueAsUnsigned() != 0
+
+
+def _evaluateTargetExpression(target):
+    evaluatedTarget = fb.evaluateInputExpression(target, printErrors=False)
+    if evaluatedTarget is not None:
+        return evaluatedTarget
+
+    objectTarget = target.replace("[self ", "[(id)self ")
+    for expression in ["(id)({})".format(objectTarget), "(id)({})".format(target)]:
+        result = fb.evaluateExpressionValue(expression, printErrors=False)
+        if fb.isSuccess(result.GetError()) and result.GetValue() is not None:
+            return result.GetValue()
+
+    fb.evaluateExpressionValue("(id)({})".format(objectTarget), printErrors=True)
+    return None
+
+
+def _isMacintoshTarget():
+    return lldb.debugger.GetSelectedTarget().GetTriple().find("apple-macosx") >= 0
+
+
+def _isCGImage(target):
+    return _evaluateBooleanExpression(
+        "(unsigned long)CFGetTypeID((CFTypeRef){}) == (unsigned long)CGImageGetTypeID()".format(
+            target
+        )
+    )
+
+
+def _imageCommandForCGImage(target):
+    if _isMacintoshTarget():
+        return "(id)[(NSImage *)[NSImage alloc] initWithCGImage:{target} size:(NSSize){{(CGFloat)CGImageGetWidth({target}), (CGFloat)CGImageGetHeight({target})}}]".format(
+            target=target
+        )
+    else:
+        return "(id)[UIImage imageWithCGImage:{}]".format(target)
+
+
+def _imageDataAddress(commandForImage):
+    commandForImage = "(id)({})".format(commandForImage)
+
+    if objectHelpers.isKindOfClass(commandForImage, "UIImage"):
+        toPNG = "(id)UIImagePNGRepresentation({})".format(commandForImage)
+    elif objectHelpers.isKindOfClass(commandForImage, "NSImage"):
+        toPNG = "(id)[(NSBitmapImageRep *)[NSBitmapImageRep imageRepWithData:(NSData *)[(NSImage *){} TIFFRepresentation]] representationUsingType:4 properties:@{{}}]".format(
+            commandForImage
+        )
+    else:
+        print(
+            "{} isn't supported. You can visualize UIImage or NSImage here.".format(
+                objectHelpers.className(commandForImage)
+            )
+        )
+        return None
+
+    return fb.evaluateExpressionValue(toPNG, tryAllThreads=True).GetValue()
+
+
+def _macintoshWindowImageForView(viewObject):
+    result = fb.evaluateExpressionValue(
+        "(id)({ NSView *chiselVisualizeView = (NSView *)"
+        + viewObject
+        + "; NSWindow *chiselVisualizeWindow = [chiselVisualizeView window]; id chiselVisualizeImage = nil; if (chiselVisualizeWindow != nil) { NSRect chiselVisualizeWindowRect = [chiselVisualizeView convertRect:[chiselVisualizeView bounds] toView:nil]; CGRect chiselVisualizeCGRect = CGRectMake(chiselVisualizeWindowRect.origin.x, chiselVisualizeWindowRect.origin.y, chiselVisualizeWindowRect.size.width, chiselVisualizeWindowRect.size.height); CGImageRef chiselVisualizeCGImage = ((CGImageRef (*)(id, SEL, CGRect, unsigned int))objc_msgSend)(chiselVisualizeWindow, @selector(_cgImageInRect:options:), chiselVisualizeCGRect, (unsigned int)0); if (chiselVisualizeCGImage != NULL) { chiselVisualizeImage = (id)[[NSImage alloc] initWithCGImage:chiselVisualizeCGImage size:NSZeroSize]; CGImageRelease(chiselVisualizeCGImage); } } chiselVisualizeImage; })",
+        printErrors=False,
+    )
+    if fb.isSuccess(result.GetError()) and result.GetValue() is not None:
+        return result.GetValue()
+    return None
+
+
+def _macintoshWindowImageForLayer(layerObject):
+    result = fb.evaluateExpressionValue(
+        "(id)({ CALayer *chiselVisualizeLayer = (CALayer *)"
+        + layerObject
+        + "; CALayer *chiselVisualizeRootLayer = chiselVisualizeLayer; NSView *chiselVisualizeHostView = nil; id chiselVisualizeImage = nil; while (chiselVisualizeRootLayer != nil) { id chiselVisualizeDelegate = [chiselVisualizeRootLayer delegate]; if ([chiselVisualizeDelegate isKindOfClass:[NSView class]]) { chiselVisualizeHostView = (NSView *)chiselVisualizeDelegate; break; } chiselVisualizeRootLayer = [chiselVisualizeRootLayer superlayer]; } if (chiselVisualizeHostView != nil && [chiselVisualizeHostView window] != nil && chiselVisualizeRootLayer != nil) { CGRect chiselVisualizeLayerRect = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(chiselVisualizeLayer, @selector(convertRect:toLayer:), [chiselVisualizeLayer bounds], chiselVisualizeRootLayer); NSRect chiselVisualizeViewRect = NSMakeRect(chiselVisualizeLayerRect.origin.x, chiselVisualizeLayerRect.origin.y, chiselVisualizeLayerRect.size.width, chiselVisualizeLayerRect.size.height); NSRect chiselVisualizeWindowRect = [chiselVisualizeHostView convertRect:chiselVisualizeViewRect toView:nil]; CGRect chiselVisualizeCGRect = CGRectMake(chiselVisualizeWindowRect.origin.x, chiselVisualizeWindowRect.origin.y, chiselVisualizeWindowRect.size.width, chiselVisualizeWindowRect.size.height); CGImageRef chiselVisualizeCGImage = ((CGImageRef (*)(id, SEL, CGRect, unsigned int))objc_msgSend)([chiselVisualizeHostView window], @selector(_cgImageInRect:options:), chiselVisualizeCGRect, (unsigned int)0); if (chiselVisualizeCGImage != NULL) { chiselVisualizeImage = (id)[[NSImage alloc] initWithCGImage:chiselVisualizeCGImage size:NSZeroSize]; CGImageRelease(chiselVisualizeCGImage); } } chiselVisualizeImage; })",
+        printErrors=False,
+    )
+    if fb.isSuccess(result.GetError()) and result.GetValue() is not None:
+        return result.GetValue()
+    return None
+
+
+def _expressionWasInterrupted(result):
+    return (
+        result.GetError() is not None
+        and str(result.GetError()).find("Expression execution was interrupted") >= 0
+    )
+
+
+def _printMacintoshVisualizationInterruption(kind):
+    print(
+        "macOS {} visualization re-renders the target subtree when a direct window snapshot is unavailable. This target was interrupted while executing app drawing code.".format(
+            kind
+        )
+    )
+
+
 def _showImage(commandForImage):
     imageDirectory = "/tmp/xcode_debug_images/"
 
@@ -32,8 +133,9 @@ def _showImage(commandForImage):
         else:
             raise
 
-    toPNG = "(id)UIImagePNGRepresentation((id){})".format(commandForImage)
-    imageDataAddress = fb.evaluateExpressionValue(toPNG, tryAllThreads=True).GetValue()
+    imageDataAddress = _imageDataAddress(commandForImage)
+    if imageDataAddress is None:
+        return
     imageBytesStartAddress = fb.evaluateExpression(
         "(void *)[(id)" + imageDataAddress + " bytes]"
     )
@@ -116,11 +218,25 @@ def _showColor(color):
 
 
 def _showLayer(layer):
-    layer = "(" + layer + ")"
-    size = "((CGRect)[(id)" + layer + " bounds]).size"
+    layer = _evaluateTargetExpression(layer)
+    if layer is None:
+        return
 
-    width = float(fb.evaluateExpression("(CGFloat)(" + size + ".width)"))
-    height = float(fb.evaluateExpression("(CGFloat)(" + size + ".height)"))
+    layerObject = "((id)(void *){})".format(layer)
+    width = float(
+        fb.evaluateExpression(
+            '(CGFloat)[(NSNumber *)['
+            + layerObject
+            + ' valueForKeyPath:@"bounds.size.width"] doubleValue]'
+        )
+    )
+    height = float(
+        fb.evaluateExpression(
+            '(CGFloat)[(NSNumber *)['
+            + layerObject
+            + ' valueForKeyPath:@"bounds.size.height"] doubleValue]'
+        )
+    )
     if width == 0.0 or height == 0.0:
         print(
             "Nothing to see here - the size of this element is {} x {}.".format(
@@ -129,21 +245,100 @@ def _showLayer(layer):
         )
         return
 
-    fb.evaluateEffect("UIGraphicsBeginImageContextWithOptions(" + size + ", NO, 0.0)")
-    fb.evaluateEffect(
-        "[(id)" + layer + " renderInContext:(void *)UIGraphicsGetCurrentContext()]"
-    )
+    if _isMacintoshTarget():
+        image = _macintoshWindowImageForLayer(layerObject)
+        if image is not None:
+            _showImage(image)
+            return
 
-    result = fb.evaluateExpressionValue(
-        "(UIImage *)UIGraphicsGetImageFromCurrentImageContext()"
-    )
-    if result.GetError() is not None and str(result.GetError()) != "success":
-        print(result.GetError())
+        result = fb.evaluateExpressionValue(
+            "(id)({ NSImage *image = (NSImage *)[[NSImage alloc] initWithSize:(NSSize){"
+            + str(width)
+            + ", "
+            + str(height)
+            + "}]; [image lockFocus]; ((void (*)(id, SEL, void *))objc_msgSend)("
+            + layerObject
+            + ", @selector(renderInContext:), ((void *(*)(id, SEL))objc_msgSend)([NSGraphicsContext currentContext], @selector(graphicsPort))); [image unlockFocus]; image; })",
+            printErrors=False,
+        )
+        if result.GetError() is not None and str(result.GetError()) != "success":
+            print(result.GetError())
+            if _expressionWasInterrupted(result):
+                _printMacintoshVisualizationInterruption("layer")
+        else:
+            image = result.GetValue()
+            _showImage(image)
     else:
-        image = result.GetValue()
-        _showImage(image)
+        fb.evaluateEffect(
+            "UIGraphicsBeginImageContextWithOptions((CGSize){"
+            + str(width)
+            + ", "
+            + str(height)
+            + "}, NO, 0.0)"
+        )
+        fb.evaluateEffect(
+            "[" + layerObject + " renderInContext:(void *)UIGraphicsGetCurrentContext()]"
+        )
 
-    fb.evaluateEffect("UIGraphicsEndImageContext()")
+        result = fb.evaluateExpressionValue(
+            "(UIImage *)UIGraphicsGetImageFromCurrentImageContext()"
+        )
+        if result.GetError() is not None and str(result.GetError()) != "success":
+            print(result.GetError())
+        else:
+            image = result.GetValue()
+            _showImage(image)
+
+        fb.evaluateEffect("UIGraphicsEndImageContext()")
+
+
+def _showView(view):
+    view = _evaluateTargetExpression(view)
+    if view is None:
+        return
+
+    viewObject = "((id)(void *){})".format(view)
+
+    if _isMacintoshTarget():
+        size = "((NSRect)[(NSView *)" + viewObject + " bounds]).size"
+        width = float(fb.evaluateExpression("(CGFloat)(" + size + ".width)"))
+        height = float(fb.evaluateExpression("(CGFloat)(" + size + ".height)"))
+        if width == 0.0 or height == 0.0:
+            print(
+                "Nothing to see here - the size of this element is {} x {}.".format(
+                    width, height
+                )
+            )
+            return
+
+        image = _macintoshWindowImageForView(viewObject)
+        if image is not None:
+            _showImage(image)
+            return
+
+        result = fb.evaluateExpressionValue(
+            "(id)({ NSView *chiselVisualizeView = (NSView *)"
+            + viewObject
+            + "; NSWindow *chiselVisualizeWindow = [chiselVisualizeView window]; NSImage *chiselVisualizeImage = nil; NSRect chiselVisualizeRect = (NSRect){{0.0, 0.0}, {"
+            + str(width)
+            + ", "
+            + str(height)
+            + "}}; if (chiselVisualizeWindow != nil) { CGFloat chiselVisualizeScale = (CGFloat)[chiselVisualizeWindow backingScaleFactor]; NSRect chiselVisualizeBackingRect = (NSRect){{0.0, 0.0}, {"
+            + str(width)
+            + " * chiselVisualizeScale, "
+            + str(height)
+            + ' * chiselVisualizeScale}}; NSBitmapImageRep *chiselVisualizeImageRep = ((NSBitmapImageRep *(*)(id, SEL, NSRect, NSRect, NSColorSpace *))objc_msgSend)(chiselVisualizeView, @selector(_bitmapImageRepForCachingDisplayInRect:toRect:colorSpace:), chiselVisualizeRect, chiselVisualizeBackingRect, [chiselVisualizeWindow colorSpace]); if (chiselVisualizeImageRep != nil) { ((void (*)(id, SEL, NSRect, NSBitmapImageRep *))objc_msgSend)(chiselVisualizeView, @selector(cacheDisplayInRect:toBitmapImageRep:), chiselVisualizeRect, chiselVisualizeImageRep); chiselVisualizeImage = (NSImage *)[[NSImage alloc] initWithSize:[chiselVisualizeImageRep size]]; [chiselVisualizeImage addRepresentation:chiselVisualizeImageRep]; } } chiselVisualizeImage; })',
+            printErrors=False,
+        )
+        if result.GetError() is not None and str(result.GetError()) != "success":
+            print(result.GetError())
+            if _expressionWasInterrupted(result):
+                _printMacintoshVisualizationInterruption("view")
+        else:
+            image = result.GetValue()
+            _showImage(image)
+    else:
+        _showLayer("[" + viewObject + " layer]")
 
 
 def _showPixelBuffer(target):
@@ -188,25 +383,27 @@ def _dataIsString(data):
 
 
 def _visualize(target):
-    target = fb.evaluateInputExpression(target)
+    target = _evaluateTargetExpression(target)
+    if target is None:
+        return
 
-    if fb.evaluateBooleanExpression(
-        "(unsigned long)CFGetTypeID((CFTypeRef)"
-        + target
-        + ") == (unsigned long)CGImageGetTypeID()"
-    ):
-        _showImage("(id)[UIImage imageWithCGImage:" + target + "]")
-    elif fb.evaluateBooleanExpression(
-        "(unsigned long)CFGetTypeID((CFTypeRef)"
-        + target
-        + ") == (unsigned long)CVPixelBufferGetTypeID()"
+    if _isCGImage(target):
+        _showImage(_imageCommandForCGImage(target))
+    elif _evaluateBooleanExpression(
+        "(unsigned long)CFGetTypeID((CFTypeRef){}) == (unsigned long)CVPixelBufferGetTypeID()".format(
+            target
+        )
     ):
         _showPixelBuffer(target)
     else:
-        if objectHelpers.isKindOfClass(target, "UIImage"):
+        if objectHelpers.isKindOfClass(target, "UIImage") or objectHelpers.isKindOfClass(
+            target, "NSImage"
+        ):
             _showImage(target)
+        elif objectHelpers.isKindOfClass(target, "NSView"):
+            _showView(target)
         elif objectHelpers.isKindOfClass(target, "UIView"):
-            _showLayer("[(id)" + target + " layer]")
+            _showView(target)
         elif objectHelpers.isKindOfClass(target, "CALayer"):
             _showLayer(target)
         elif (
@@ -227,10 +424,17 @@ def _visualize(target):
             else:
                 print("Data isn't an image and isn't a string.")
         elif objectHelpers.isKindOfClass(target, "CIImage"):
-            _showImage("[UIImage imageWithCIImage:(id)" + target + "]")
+            if _isMacintoshTarget():
+                _showImage(
+                    "(id)({ NSCIImageRep *chiselVisualizeImageRep = [NSCIImageRep imageRepWithCIImage:(CIImage *)"
+                    + target
+                    + "]; NSImage *chiselVisualizeImage = [[NSImage alloc] initWithSize:[chiselVisualizeImageRep size]]; [chiselVisualizeImage addRepresentation:chiselVisualizeImageRep]; chiselVisualizeImage; })"
+                )
+            else:
+                _showImage("[UIImage imageWithCIImage:(id)" + target + "]")
         else:
             print(
-                "{} isn't supported. You can visualize UIImage, CGImageRef, UIView, CALayer, NSData, UIColor, CIColor, CIImage, CGColorRef or CVPixelBuffer.".format(
+                "{} isn't supported. You can visualize UIImage, NSImage, CGImageRef, UIView, NSView, CALayer, NSData, UIColor, CIColor, CIImage, CGColorRef or CVPixelBuffer.".format(
                     objectHelpers.className(target)
                 )
             )
@@ -241,7 +445,7 @@ class FBVisualizeCommand(fb.FBCommand):
         return "visualize"
 
     def description(self):
-        return "Open a UIImage, CGImageRef, UIView, CALayer, NSData, UIColor, CIColor, CIImage, CGColorRef or CVPixelBuffer in Preview.app on your Mac."
+        return "Open a UIImage, NSImage, CGImageRef, UIView, NSView, CALayer, NSData, UIColor, CIColor, CIImage, CGColorRef or CVPixelBuffer in Preview.app on your Mac."
 
     def args(self):
         return [
